@@ -59,26 +59,35 @@ def col_rules(page, x0, x1, tol=3.0, cover=0.8):
     return out
 
 def team_name(text_lines):
-    """recieves the text extracted from above the table and works out which team the table belongs to"""
-    banner = header = None # banner stores the index of the line containing the words Car presentation, #header stores the index of a line that appears to contain the table column headings
-    for i, l in enumerate(text_lines): 
-        low = l.strip().lower()
-        if banner is None and low.startswith("car presentation"):
+    """Extract a team only from the text following a car-presentation banner.
+
+    Some PDFs put the circuit name before "Car Presentation" on the same line,
+    while continuation pages may have update-row text above the table and no
+    banner at all. Requiring the banner prevents those rows being mistaken for
+    a team name; parse_pdf will then retain the previous page's team.
+    """
+    banner = header = None
+    for i, line in enumerate(text_lines):
+        low = line.strip().lower()
+        if banner is None and re.search(r"\bcar\s+presentation\b", low):
             banner = i
         if header is None and low.startswith("updated") and ("reason" in low or "primary" in low):
             header = i
-    start = (banner + 1) if banner is not None else 0
-    if header is not None:
-        cand = " ".join(text_lines[start:header]).strip()
-        if not cand:
+
+    if banner is None:
+        # A few older PDFs omit the banner and put only the team name above
+        # the table. Accept that one-line form, but ignore multi-line text on
+        # continuation pages where it may be the tail of an update row.
+        if len(text_lines) != 1:
             return None
-    elif banner is not None:
-        cand = text_lines[start] if start < len(text_lines) else ""
-    elif text_lines:
-        cand = " ".join(text_lines).strip()
+        candidate = text_lines[0]
+        return (clean(candidate).strip("*").strip().rstrip(".")) or None
+
+    if header is not None and header > banner:
+        candidate = " ".join(text_lines[banner + 1:header]).strip()
     else:
-        return None
-    return (clean(cand).strip("*").strip().rstrip(".")) or None
+        candidate = text_lines[banner + 1] if banner + 1 < len(text_lines) else ""
+    return (clean(candidate).strip("*").strip().rstrip(".")) or None
 
 def parse_team_page(page, edges):
     """ takes a PDF page and its table column boundaries, then extracts the team name and the rows of technical updates"""
@@ -139,6 +148,7 @@ def parse_team_page(page, edges):
             rows.append(cells)
 
     _reconcile_merged_reason(rows)
+    _reconcile_group_descriptions(rows)
 
     continues = bool(rows) and not rows[0][0] and not rows[0][1]
     return team, rows, continues
@@ -157,6 +167,77 @@ def _reconcile_merged_reason(rows):
             for k in range(i, j):
                 rows[k][2] = combined
         i = j
+
+def _reconcile_group_descriptions(rows):
+    """Fill blank descriptions only inside clearly identifiable update packages."""
+    i = 0
+    while i < len(rows):
+        reason = rows[i][2]
+        component = rows[i][1].lower()
+        if not reason or not component:
+            i += 1
+            continue
+
+        if "front wing" in component or "nose" in component:
+            category = "front"
+        elif any(term in component for term in ("rear wing", "beam wing")):
+            category = "rear_wing"
+        elif any(term in component for term in
+                 ("floor", "diffuser", "coke", "engine cover")):
+            category = "floor_package"
+        else:
+            category = component
+
+        j = i + 1
+        while j < len(rows) and rows[j][2] == reason:
+            next_component = rows[j][1].lower()
+            if "front wing" in next_component or "nose" in next_component:
+                next_category = "front"
+            elif any(term in next_component for term in ("rear wing", "beam wing")):
+                next_category = "rear_wing"
+            elif any(term in next_component for term in
+                     ("floor", "diffuser", "coke", "engine cover")):
+                next_category = "floor_package"
+            else:
+                next_category = next_component
+            if next_category != category:
+                break
+            j += 1
+
+        group = rows[i:j]
+        descriptions = [row[4] for row in group if row[4]]
+        combined = clean(" ".join(descriptions))
+        group_text = combined.lower()
+        shared_description = (
+            (category == "front" and "package" in group_text)
+            or (category == "rear_wing" and "three components" in group_text)
+            or (category == "floor_package" and (
+                "floor package" in group_text
+                or "all floor changes" in group_text
+                or (len(group) >= 4 and "floor" in group_text
+                    and any(term in group_text for term in ("boat", "diffuser")))
+            ))
+        )
+
+        if descriptions and shared_description:
+            for row in group:
+                row[4] = combined
+        i = j
+
+    # Some event-specific packages span different component families, but the
+    # source explicitly identifies them as a package in the shared description.
+    i = 0
+    while i < len(rows):
+        reason = rows[i][2]
+        j = i + 1
+        while reason and j < len(rows) and rows[j][2] == reason:
+            j += 1
+        group = rows[i:j]
+        combined = clean(" ".join(row[4] for row in group if row[4]))
+        if "seen as a package" in combined.lower():
+            for row in group:
+                row[4] = combined
+        i = max(j, i + 1)
 
 def parse_pdf(path):
     """Parse one Car Presentation Submissions PDF into a list of record dicts."""
